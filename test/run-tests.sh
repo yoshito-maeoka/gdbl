@@ -79,23 +79,45 @@ test_defaults_to_japanese() {
   assert_contains "$(cat "$PROMPT_LOG")" "in Japanese" "default language is Japanese"
 }
 
-test_english_option() {
-  printf 'hallo\n' | "$GBDL" e >/dev/null 2>&1
-  assert_contains "$(cat "$PROMPT_LOG")" "in English" "'e' selects English"
+test_language_code_option() {
+  printf 'hallo\n' | "$GBDL" -l en >/dev/null 2>&1
+  assert_contains "$(cat "$PROMPT_LOG")" "in English" "'-l en' selects English"
 }
 
-test_german_option() {
-  printf 'hello\n' | "$GBDL" g >/dev/null 2>&1
-  assert_contains "$(cat "$PROMPT_LOG")" "in German" "'g' selects German"
+test_language_code_is_case_insensitive() {
+  printf 'hello\n' | "$GBDL" -l DE >/dev/null 2>&1
+  assert_contains "$(cat "$PROMPT_LOG")" "in German" "'-l DE' selects German"
 }
 
-test_dash_and_long_options() {
-  printf 'hello\n' | "$GBDL" --german >/dev/null 2>&1
-  assert_contains "$(cat "$PROMPT_LOG")" "in German" "'--german' selects German"
+test_any_iso_639_1_code_is_accepted() {
+  printf 'hello\n' | "$GBDL" -l fr >/dev/null 2>&1
+  assert_contains "$(cat "$PROMPT_LOG")" "in French" "'-l fr' selects French"
+}
+
+test_long_and_equals_forms() {
+  printf 'hello\n' | "$GBDL" --lang=de >/dev/null 2>&1
+  assert_contains "$(cat "$PROMPT_LOG")" "in German" "'--lang=de' selects German"
+}
+
+test_unknown_language_code_fails() {
+  printf '' | "$GBDL" -l xx >/dev/null 2>&1
+  assert_equals "$?" "2" "an unassigned language code exits with usage error"
+}
+
+test_language_option_without_a_value_fails() {
+  printf '' | "$GBDL" -l >/dev/null 2>&1
+  assert_equals "$?" "2" "-l without a code exits with usage error"
+}
+
+test_list_option_lists_codes() {
+  local output
+  output="$("$GBDL" --list 2>&1)"
+  assert_contains "$output" "ja" "--list mentions the Japanese code"
+  assert_contains "$output" "Vietnamese" "--list mentions language names"
 }
 
 test_prompt_harness_format() {
-  printf 'guten Tag\n' | "$GBDL" j >/dev/null 2>&1
+  printf 'guten Tag\n' | "$GBDL" -l ja >/dev/null 2>&1
   local expected='please translate this text in Japanese, and please print out only the result:
 guten Tag'
   assert_equals "$(cat "$PROMPT_LOG")" "$expected" "prompt harness text is exact"
@@ -108,13 +130,13 @@ test_prints_translation_result() {
 }
 
 test_wrapped_paragraph_is_one_translation() {
-  printf 'one\ntwo\n' | "$GBDL" e >/dev/null 2>&1
+  printf 'one\ntwo\n' | "$GBDL" -l en >/dev/null 2>&1
   assert_equals "$(grep -c '^run$' "$CALL_LOG")" "1" \
     "consecutive lines are translated as a single paragraph"
 }
 
 test_paragraph_is_sent_whole_with_line_breaks() {
-  printf 'the quick brown\nfox jumps over\n' | "$GBDL" e >/dev/null 2>&1
+  printf 'the quick brown\nfox jumps over\n' | "$GBDL" -l en >/dev/null 2>&1
   local expected='please translate this text in English, and please print out only the result:
 the quick brown
 fox jumps over'
@@ -130,7 +152,7 @@ test_blank_lines_are_not_translated() {
 test_blank_lines_are_printed_as_blank_lines() {
   # The prompt label is stripped so only the translated text remains.
   local output
-  output="$(printf 'one\n\ntwo\n' | "$GBDL" e 2>/dev/null | sed 's/^\[English\] > //')"
+  output="$(printf 'one\n\ntwo\n' | "$GBDL" -l en 2>/dev/null | sed 's/^\[English\] > //')"
   local expected='TRANSLATED
 
 TRANSLATED'
@@ -139,7 +161,7 @@ TRANSLATED'
 
 test_consecutive_blank_lines_are_all_kept() {
   local output
-  output="$(printf 'one\n\n\ntwo\n' | "$GBDL" e 2>/dev/null | sed 's/^\[English\] > //')"
+  output="$(printf 'one\n\n\ntwo\n' | "$GBDL" -l en 2>/dev/null | sed 's/^\[English\] > //')"
   local expected='TRANSLATED
 
 
@@ -148,13 +170,13 @@ TRANSLATED'
 }
 
 test_translates_every_paragraph_across_blank_lines() {
-  printf 'one\n\ntwo\n\n\nthree\n' | "$GBDL" e >/dev/null 2>&1
+  printf 'one\n\ntwo\n\n\nthree\n' | "$GBDL" -l en >/dev/null 2>&1
   assert_equals "$(grep -c '^run$' "$CALL_LOG")" "3" \
     "paragraphs after a blank line are still translated"
 }
 
 test_final_line_without_newline_is_translated() {
-  printf 'one\n\ntwo' | "$GBDL" e >/dev/null 2>&1
+  printf 'one\n\ntwo' | "$GBDL" -l en >/dev/null 2>&1
   assert_equals "$(grep -c '^run$' "$CALL_LOG")" "2" \
     "a last line with no trailing newline is not dropped"
 }
@@ -176,13 +198,13 @@ test_does_not_start_server_when_already_running() {
 }
 
 test_unknown_option_fails() {
-  printf '' | "$GBDL" x >/dev/null 2>&1
+  printf '' | "$GBDL" -x >/dev/null 2>&1
   assert_equals "$?" "2" "unknown option exits with usage error"
 }
 
-test_too_many_arguments_fail() {
-  printf '' | "$GBDL" e g >/dev/null 2>&1
-  assert_equals "$?" "2" "more than one argument exits with usage error"
+test_positional_argument_fails() {
+  printf '' | "$GBDL" test.txt >/dev/null 2>&1
+  assert_equals "$?" "2" "a bare argument exits with usage error"
 }
 
 test_help_option() {
@@ -253,6 +275,88 @@ test_typed_lines_stay_separate() {
 test_model_is_overridable() {
   printf 'hello\n' | GBDL_MODEL="tiny:1b" "$GBDL" >/dev/null 2>&1
   assert_contains "$(cat "$PROMPT_LOG")" "please translate" "custom model still translates"
+}
+
+# --- file mode --------------------------------------------------------------
+
+test_file_mode_default_output_name() {
+  printf 'hello\n' >"$WORK_DIR/test.txt"
+  "$GBDL" -f "$WORK_DIR/test.txt" >/dev/null 2>&1
+  assert_equals "$([[ -f "$WORK_DIR/test-ja.txt" ]] && printf yes || printf no)" "yes" \
+    "test.txt is translated into test-ja.txt"
+  assert_equals "$(cat "$WORK_DIR/test-ja.txt")" "TRANSLATED" \
+    "the translation is written to the output file"
+}
+
+test_file_mode_output_name_follows_the_language_code() {
+  printf 'hello\n' >"$WORK_DIR/test.txt"
+  "$GBDL" -l de -f "$WORK_DIR/test.txt" >/dev/null 2>&1
+  assert_equals "$([[ -f "$WORK_DIR/test-de.txt" ]] && printf yes || printf no)" "yes" \
+    "-l de writes test-de.txt"
+}
+
+test_file_mode_without_a_suffix() {
+  printf 'hello\n' >"$WORK_DIR/notes"
+  "$GBDL" -f "$WORK_DIR/notes" >/dev/null 2>&1
+  assert_equals "$([[ -f "$WORK_DIR/notes-ja" ]] && printf yes || printf no)" "yes" \
+    "a name with no suffix just gets the code appended"
+}
+
+test_file_mode_explicit_output() {
+  printf 'hello\n' >"$WORK_DIR/test.txt"
+  "$GBDL" -f "$WORK_DIR/test.txt" -o "$WORK_DIR/out.txt" >/dev/null 2>&1
+  assert_equals "$(cat "$WORK_DIR/out.txt" 2>/dev/null)" "TRANSLATED" \
+    "-o chooses the output file"
+}
+
+test_file_mode_translates_the_target_language() {
+  printf 'hello\n' >"$WORK_DIR/test.txt"
+  "$GBDL" -l fr -f "$WORK_DIR/test.txt" >/dev/null 2>&1
+  assert_contains "$(cat "$PROMPT_LOG")" "in French" "the file is translated into French"
+}
+
+test_file_mode_keeps_paragraph_shape() {
+  printf 'one\ntwo\n\nthree\n' >"$WORK_DIR/test.txt"
+  "$GBDL" -f "$WORK_DIR/test.txt" >/dev/null 2>&1
+  assert_equals "$(grep -c '^run$' "$CALL_LOG")" "2" \
+    "each paragraph of the file is one translation"
+  local expected='TRANSLATED
+
+TRANSLATED'
+  assert_equals "$(cat "$WORK_DIR/test-ja.txt")" "$expected" \
+    "blank lines of the file are kept in the output"
+}
+
+test_file_mode_last_line_without_newline() {
+  printf 'one\n\ntwo' >"$WORK_DIR/test.txt"
+  "$GBDL" -f "$WORK_DIR/test.txt" >/dev/null 2>&1
+  assert_equals "$(grep -c '^run$' "$CALL_LOG")" "2" \
+    "a file whose last line has no newline is fully translated"
+}
+
+test_file_mode_missing_file_fails() {
+  "$GBDL" -f "$WORK_DIR/nope.txt" >/dev/null 2>&1
+  assert_equals "$?" "66" "a missing input file exits with 66"
+}
+
+test_file_mode_refuses_to_overwrite() {
+  printf 'hello\n' >"$WORK_DIR/test.txt"
+  printf 'keep me\n' >"$WORK_DIR/test-ja.txt"
+  "$GBDL" -f "$WORK_DIR/test.txt" >/dev/null 2>&1
+  assert_equals "$?" "2" "an existing output file is not overwritten"
+  assert_equals "$(cat "$WORK_DIR/test-ja.txt")" "keep me" "the existing file is untouched"
+}
+
+test_file_mode_force_overwrites() {
+  printf 'hello\n' >"$WORK_DIR/test.txt"
+  printf 'replace me\n' >"$WORK_DIR/test-ja.txt"
+  "$GBDL" --force -f "$WORK_DIR/test.txt" >/dev/null 2>&1
+  assert_equals "$(cat "$WORK_DIR/test-ja.txt")" "TRANSLATED" "--force overwrites the output"
+}
+
+test_output_without_a_file_fails() {
+  printf '' | "$GBDL" -o "$WORK_DIR/out.txt" >/dev/null 2>&1
+  assert_equals "$?" "2" "-o without -f exits with usage error"
 }
 
 # --- main -------------------------------------------------------------------

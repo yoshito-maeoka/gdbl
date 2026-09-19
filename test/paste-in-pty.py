@@ -59,7 +59,7 @@ def main():
 
     pid, fd = pty.fork()
     if pid == 0:
-        os.execvp(gbdl, [gbdl, "j"])
+        os.execvp(gbdl, [gbdl, "-l", "ja"])
 
     banner = drain(fd, 2.0)
 

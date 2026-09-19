@@ -12,11 +12,12 @@ A DeepL-style translator for your terminal, running fully offline on a local
 [Ollama](https://ollama.com) model.
 
 `gbdl` is a thin wrapper around `ollama run {your-favorite-model}` that adds a fixed
-translation prompt and an interactive read–translate–print loop. No API key,
+translation prompt, an interactive read–translate–print loop and a file mode.
+No API key,
 no network, no data leaving your machine. gemma3:12b is the default model to use.
 
 ```console
-$ gbdl j
+$ gbdl
 gbdl: model: gemma3:12b - quit with Ctrl-D or Ctrl-C
 [Japanese] > Guten Morgen, wie geht es dir?
 おはよう、元気ですか？
@@ -29,8 +30,10 @@ gbdl: model: gemma3:12b - quit with Ctrl-D or Ctrl-C
 
 ## Features
 
-- **Three target languages** — Japanese (default), English, German
+- **Every ISO 639-1 language** — pick one with `-l` (two-letter code, `ja` by
+  default); `gbdl -L` lists them all
 - **Interactive loop** — type a line, get the translation, prompt returns
+- **File mode** — `-f test.txt` writes `test-ja.txt` next to the original
 - **Auto-starts the Ollama server** if it is not already running
 - **Result only** — the prompt asks the model to print nothing but the translation
 - **Zero dependencies** beyond `bash` and `ollama`
@@ -68,16 +71,23 @@ A symlink keeps the installed command in sync with the repository, so a
 ## Usage
 
 ```
-gbdl [j|e|g]
+gbdl [-l CODE] [-f FILE] [-o FILE]
 ```
 
-| Option | Long form    | Target language        |
-| ------ | ------------ | ---------------------- |
-| `j`    | `--japanese` | Japanese (**default**) |
-| `e`    | `--english`  | English                |
-| `g`    | `--german`   | German                 |
+| Option            | Long form         | Meaning                                                  |
+| ----------------- | ----------------- | -------------------------------------------------------- |
+| `-l CODE`         | `--lang CODE`     | Target language, a two-letter ISO 639-1 code (`ja`)       |
+| `-f FILE`         | `--file FILE`     | Translate a file instead of reading from the terminal     |
+| `-o FILE`         | `--output FILE`   | Where to write the translation                            |
+|                   | `--force`         | Overwrite the output file if it already exists            |
+| `-L`              | `--list`          | List the supported language codes                         |
+| `-h`              | `--help`          | Show usage                                                |
 
-Dashed short forms (`-j`, `-e`, `-g`) work too. `-h` / `--help` prints usage.
+`--lang=de` works as well as `--lang de`, and the code is case-insensitive.
+Any of the 183 ISO 639-1 codes is accepted — `ja`, `en`, `de`, `fr`, `zh`,
+`pt`, `ko`, … — and an unknown one is a usage error.
+
+### Interactive mode
 
 Type a line and press <kbd>Enter</kbd> to translate it. The prompt returns for
 the next input.
@@ -92,7 +102,7 @@ at a time, not a line at a time:
   shape of the original text is kept.
 
 ```console
-$ gbdl j
+$ gbdl
 [Japanese] > Der Bericht ist fertig. Ich habe alle Zahlen
 noch einmal geprüft.
 
@@ -111,6 +121,29 @@ Bitte lies ihn vor dem Meeting.
 
 The source language is detected by the model — you can mix German, English,
 Japanese and anything else `gemma3` understands in the same session.
+
+### File mode
+
+With `-f` the whole file is translated at once and written to a second file,
+paragraph structure and blank lines intact:
+
+```console
+$ gbdl -f test.txt
+gbdl: model: gemma3:12b - translating test.txt into Japanese
+gbdl: wrote test-ja.txt
+```
+
+The output name is the input name with the language code inserted before the
+suffix, so `-l ja` turns `test.txt` into `test-ja.txt`, `-l de` turns
+`report.md` into `report-de.md`, and a name without a suffix simply gets the
+code appended (`notes` → `notes-ja`). `-o` overrides it:
+
+```sh
+gbdl -l fr -f docs/intro.md -o /tmp/intro.fr.md
+```
+
+An existing output file is never clobbered silently: `gbdl` stops with a usage
+error unless `--force` is given.
 
 ## How it works
 
@@ -164,22 +197,24 @@ later sessions start instantly.
 Use a smaller model on a memory-constrained machine:
 
 ```sh
-GBDL_MODEL=gemma3:4b gbdl e
+GBDL_MODEL=gemma3:4b gbdl -l en
 ```
 
 ## Exit codes
 
-| Code  | Meaning                                           |
-| ----- | ------------------------------------------------- |
-| `0`   | Clean exit (<kbd>Ctrl-D</kbd> or `--help`)        |
-| `2`   | Usage error — unknown or too many arguments       |
-| `69`  | `ollama` not found, or the server failed to start |
-| `130` | Interrupted with <kbd>Ctrl-C</kbd>                |
+| Code  | Meaning                                                      |
+| ----- | ------------------------------------------------------------ |
+| `0`   | Clean exit (<kbd>Ctrl-D</kbd>, `--help` or `--list`)          |
+| `2`   | Usage error — unknown option or code, or the output exists    |
+| `66`  | The input file given to `-f` is missing or unreadable         |
+| `69`  | `ollama` not found, or the server failed to start             |
+| `130` | Interrupted with <kbd>Ctrl-C</kbd>                            |
 
 ## Development
 
 ```
 gbdl                    the CLI (a single bash script)
+lang-code.csv           ISO 639-1 codes; the source of the table inside gbdl
 test/run-tests.sh       test suite
 test/paste-in-pty.py    drives the CLI through a pty for the paste tests
 ```
@@ -192,9 +227,10 @@ Run the tests:
 
 The suite executes the real CLI against a stub `ollama` binary injected into
 `PATH`, so it needs neither a downloaded model nor a running server and
-finishes in a couple of seconds. It covers option parsing, the exact prompt
-text, paragraph grouping, blank-line handling, EOF behaviour, error exit
-codes, and the server auto-start logic.
+finishes in a couple of seconds. It covers option parsing, language-code
+resolution, the exact prompt text, paragraph grouping, blank-line handling,
+file mode with its default and explicit output names, EOF behaviour, error
+exit codes, and the server auto-start logic.
 
 Two cases need more than a pipe:
 

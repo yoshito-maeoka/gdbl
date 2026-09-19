@@ -1,24 +1,213 @@
 #!/usr/bin/env bash
 #
-# gbdl - an interactive translator on top of `ollama run gemma3:12b`.
+# gbdl - a translator on top of `ollama run gemma3:12b`.
 #
-# Usage: gbdl [j|e|g]
-#   j  translate into Japanese (default)
-#   e  translate into English
-#   g  translate into German
+# Usage: gbdl [-l CODE] [-f FILE] [-o FILE]
+#   -l CODE  target language as a two-letter ISO 639-1 code (default: ja)
+#   -f FILE  translate a file instead of reading from the terminal
+#   -o FILE  where to write the translation (default: FILE-CODE.suffix)
 #
-# Type text, press Enter, get the translation. Quit with Ctrl-D or Ctrl-C.
+# Without -f the script is interactive: type text, press Enter, get the
+# translation. Quit with Ctrl-D or Ctrl-C.
 
 set -uo pipefail
 
 readonly DEFAULT_MODEL="gemma3:12b"
 readonly MODEL="${GBDL_MODEL:-$DEFAULT_MODEL}"
-readonly DEFAULT_LANGUAGE="Japanese"
+readonly DEFAULT_LANGUAGE_CODE="ja"
 readonly SERVER_START_TIMEOUT_SECONDS=30
 readonly SERVER_POLL_INTERVAL_SECONDS=0.3
 readonly EXIT_USAGE=2
+readonly EXIT_NOINPUT=66
 readonly EXIT_UNAVAILABLE=69
 readonly EXIT_INTERRUPTED=130
+
+# ISO 639-1 code to language name, one `code:Name` per line, generated from
+# lang-code.csv. Where the standard gives a language several names only the
+# first is kept: it is the one the model is most likely to recognise.
+readonly LANGUAGES='aa:Afar
+ab:Abkhazian
+ae:Avestan
+af:Afrikaans
+ak:Akan
+am:Amharic
+an:Aragonese
+ar:Arabic
+as:Assamese
+av:Avaric
+ay:Aymara
+az:Azerbaijani
+ba:Bashkir
+be:Belarusian
+bg:Bulgarian
+bi:Bislama
+bm:Bambara
+bn:Bengali
+bo:Tibetan
+br:Breton
+bs:Bosnian
+ca:Catalan
+ce:Chechen
+ch:Chamorro
+co:Corsican
+cr:Cree
+cs:Czech
+cu:Church Slavic
+cv:Chuvash
+cy:Welsh
+da:Danish
+de:German
+dv:Divehi
+dz:Dzongkha
+ee:Ewe
+el:Modern Greek
+en:English
+eo:Esperanto
+es:Spanish
+et:Estonian
+eu:Basque
+fa:Persian
+ff:Fulah
+fi:Finnish
+fj:Fijian
+fo:Faroese
+fr:French
+fy:Western Frisian
+ga:Irish
+gd:Gaelic
+gl:Galician
+gn:Guarani
+gu:Gujarati
+gv:Manx
+ha:Hausa
+he:Hebrew
+hi:Hindi
+ho:Hiri Motu
+hr:Croatian
+ht:Haitian
+hu:Hungarian
+hy:Armenian
+hz:Herero
+ia:Interlingua
+id:Indonesian
+ie:Interlingue
+ig:Igbo
+ii:Sichuan Yi
+ik:Inupiaq
+io:Ido
+is:Icelandic
+it:Italian
+iu:Inuktitut
+ja:Japanese
+jv:Javanese
+ka:Georgian
+kg:Kongo
+ki:Kikuyu
+kj:Kuanyama
+kk:Kazakh
+kl:Kalaallisut
+km:Central Khmer
+kn:Kannada
+ko:Korean
+kr:Kanuri
+ks:Kashmiri
+ku:Kurdish
+kv:Komi
+kw:Cornish
+ky:Kirghiz
+la:Latin
+lb:Luxembourgish
+lg:Ganda
+li:Limburgan
+ln:Lingala
+lo:Lao
+lt:Lithuanian
+lu:Luba-Katanga
+lv:Latvian
+mg:Malagasy
+mh:Marshallese
+mi:Maori
+mk:Macedonian
+ml:Malayalam
+mn:Mongolian
+mr:Marathi
+ms:Malay
+mt:Maltese
+my:Burmese
+na:Nauru
+nb:Norwegian Bokmål
+nd:North Ndebele
+ne:Nepali
+ng:Ndonga
+nl:Dutch
+nn:Norwegian Nynorsk
+no:Norwegian
+nr:South Ndebele
+nv:Navajo
+ny:Chichewa
+oc:Occitan
+oj:Ojibwa
+om:Oromo
+or:Oriya
+os:Ossetian
+pa:Panjabi
+pi:Pali
+pl:Polish
+ps:Pushto
+pt:Portuguese
+qu:Quechua
+rm:Romansh
+rn:Rundi
+ro:Romanian
+ru:Russian
+rw:Kinyarwanda
+sa:Sanskrit
+sc:Sardinian
+sd:Sindhi
+se:Northern Sami
+sg:Sango
+si:Sinhala
+sk:Slovak
+sl:Slovenian
+sm:Samoan
+sn:Shona
+so:Somali
+sq:Albanian
+sr:Serbian
+ss:Swati
+st:Sotho
+su:Sundanese
+sv:Swedish
+sw:Swahili
+ta:Tamil
+te:Telugu
+tg:Tajik
+th:Thai
+ti:Tigrinya
+tk:Turkmen
+tl:Tagalog
+tn:Tswana
+to:Tonga
+tr:Turkish
+ts:Tsonga
+tt:Tatar
+tw:Twi
+ty:Tahitian
+ug:Uighur
+uk:Ukrainian
+ur:Urdu
+uz:Uzbek
+ve:Venda
+vi:Vietnamese
+vo:Volapük
+wa:Walloon
+wo:Wolof
+xh:Xhosa
+yi:Yiddish
+yo:Yoruba
+za:Zhuang
+zh:Chinese
+zu:Zulu'
 
 # How long to keep collecting lines after the first one before deciding the
 # input is finished. A paste arrives in one burst and is collected whole; a
@@ -41,20 +230,25 @@ SAVED_STTY=""
 
 usage() {
   cat <<'USAGE'
-Usage: gbdl [j|e|g]
+Usage: gbdl [-l CODE] [-f FILE] [-o FILE]
 
-Interactive translator backed by a local Ollama model.
+Translator backed by a local Ollama model. Interactive unless -f is given.
 
 Options:
-  j, -j, --japanese   translate into Japanese (default)
-  e, -e, --english    translate into English
-  g, -g, --german     translate into German
+  -l, --lang CODE     target language as a two-letter ISO 639-1 code
+                      (default: ja). Examples: ja, en, de, fr, zh
+  -f, --file FILE     translate FILE instead of reading from the terminal
+  -o, --output FILE   write the translation to FILE. Defaults to the input
+                      name with the language code appended: test.txt with
+                      -l ja becomes test-ja.txt
+      --force         overwrite the output file if it already exists
+  -L, --list          list the supported language codes
   -h, --help          show this help
 
 Environment:
   GBDL_MODEL          Ollama model to use (default: gemma3:12b)
 
-Quit with Ctrl-D or Ctrl-C.
+Quit the interactive loop with Ctrl-D or Ctrl-C.
 USAGE
 }
 
@@ -66,34 +260,47 @@ log_info() {
   printf 'gbdl: %s\n' "$*" >&2
 }
 
-# Maps a CLI language flag to the language name used in the prompt.
-resolve_language() {
-  case "$1" in
-    j | -j | --japanese) printf '%s' "Japanese" ;;
-    e | -e | --english) printf '%s' "English" ;;
-    g | -g | --german) printf '%s' "German" ;;
-    *) return 1 ;;
-  esac
+list_languages() {
+  printf '%s\n' "$LANGUAGES" | tr ':' '\t'
 }
 
-parse_language_argument() {
-  if [[ $# -eq 0 ]]; then
-    printf '%s' "$DEFAULT_LANGUAGE"
-    return 0
+# Maps a two-letter ISO 639-1 code to the language name used in the prompt.
+resolve_language() {
+  local wanted="$1" code name
+  [[ "$wanted" == [A-Za-z][A-Za-z] ]] || return 1
+  wanted="$(printf '%s' "$wanted" | tr '[:upper:]' '[:lower:]')"
+
+  while IFS=: read -r code name; do
+    if [[ "$code" == "$wanted" ]]; then
+      printf '%s' "$name"
+      return 0
+    fi
+  done <<<"$LANGUAGES"
+
+  return 1
+}
+
+# Builds the default output path: the input path with -CODE inserted before
+# the suffix, so test.txt with -l ja becomes test-ja.txt. A name with no
+# suffix, or one whose only dot starts it, just gets the code appended.
+default_output_path() {
+  local input="$1" code="$2"
+  local dir base
+
+  dir="$(dirname -- "$input")"
+  base="$(basename -- "$input")"
+
+  local stem="$base" suffix=""
+  if [[ "$base" == ?*.* ]]; then
+    stem="${base%.*}"
+    suffix=".${base##*.}"
   fi
 
-  if [[ $# -gt 1 ]]; then
-    log_error "too many arguments: expected at most one language option"
-    return "$EXIT_USAGE"
+  if [[ "$dir" == "." && "$input" != ./* ]]; then
+    printf '%s-%s%s' "$stem" "$code" "$suffix"
+  else
+    printf '%s/%s-%s%s' "${dir%/}" "$stem" "$code" "$suffix"
   fi
-
-  local language
-  if ! language="$(resolve_language "$1")"; then
-    log_error "unknown option '$1' (expected j, e or g)"
-    return "$EXIT_USAGE"
-  fi
-
-  printf '%s' "$language"
 }
 
 is_server_running() {
@@ -285,6 +492,23 @@ read_block() {
   fi
 }
 
+# Reads a whole file into BLOCK_LINES, keeping a last line that has no
+# trailing newline.
+read_file_block() {
+  local path="$1" line
+  BLOCK_LINES=()
+  BLOCK_UNTERMINATED=0
+
+  while :; do
+    line=""
+    if ! IFS= read -r line; then
+      [[ -n "$line" ]] && BLOCK_LINES+=("$line")
+      break
+    fi
+    BLOCK_LINES+=("$line")
+  done <"$path"
+}
+
 # Translates one paragraph as a single unit. A hard-wrapped paragraph must not
 # be sent line by line: each line is a sentence fragment, and the model can
 # only translate what it is given.
@@ -348,29 +572,135 @@ run_repl() {
   printf '\n'
 }
 
+# Translates a whole file into another file, paragraph by paragraph, keeping
+# the blank lines of the original.
+run_file() {
+  local language="$1" input="$2" output="$3"
+
+  read_file_block "$input" || return "$EXIT_NOINPUT"
+
+  if [[ ${#BLOCK_LINES[@]} -eq 0 ]]; then
+    log_info "'$input' is empty; writing an empty '$output'"
+    : >"$output" || return "$EXIT_NOINPUT"
+    return 0
+  fi
+
+  translate_block "$language" >"$output" || return "$EXIT_NOINPUT"
+  log_info "wrote $output"
+}
+
 main() {
-  case "${1-}" in
-    -h | --help)
-      usage
-      return 0
-      ;;
-  esac
+  local language_code="$DEFAULT_LANGUAGE_CODE"
+  local input_file="" output_file="" force=0
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -h | --help)
+        usage
+        return 0
+        ;;
+      -L | --list)
+        list_languages
+        return 0
+        ;;
+      -l | --lang | --language)
+        [[ $# -ge 2 ]] || { log_error "$1 needs a language code"; usage >&2; return "$EXIT_USAGE"; }
+        language_code="$2"
+        shift 2
+        ;;
+      -l=* | --lang=* | --language=*)
+        language_code="${1#*=}"
+        shift
+        ;;
+      -f | --file)
+        [[ $# -ge 2 ]] || { log_error "$1 needs a file"; usage >&2; return "$EXIT_USAGE"; }
+        input_file="$2"
+        shift 2
+        ;;
+      -f=* | --file=*)
+        input_file="${1#*=}"
+        shift
+        ;;
+      -o | --output)
+        [[ $# -ge 2 ]] || { log_error "$1 needs a file"; usage >&2; return "$EXIT_USAGE"; }
+        output_file="$2"
+        shift 2
+        ;;
+      -o=* | --output=*)
+        output_file="${1#*=}"
+        shift
+        ;;
+      --force)
+        force=1
+        shift
+        ;;
+      --)
+        shift
+        break
+        ;;
+      *)
+        log_error "unknown option '$1'"
+        usage >&2
+        return "$EXIT_USAGE"
+        ;;
+    esac
+  done
+
+  if [[ $# -gt 0 ]]; then
+    log_error "unexpected argument '$1' (the file to translate goes after -f)"
+    usage >&2
+    return "$EXIT_USAGE"
+  fi
+
+  local language
+  if ! language="$(resolve_language "$language_code")"; then
+    log_error "unknown language code '$language_code' (expected a two-letter ISO 639-1 code; -L lists them)"
+    usage >&2
+    return "$EXIT_USAGE"
+  fi
+  language_code="$(printf '%s' "$language_code" | tr '[:upper:]' '[:lower:]')"
+
+  if [[ -z "$input_file" && -n "$output_file" ]]; then
+    log_error "-o only makes sense together with -f"
+    usage >&2
+    return "$EXIT_USAGE"
+  fi
+
+  if [[ -n "$input_file" ]]; then
+    if [[ ! -f "$input_file" ]]; then
+      log_error "no such file: '$input_file'"
+      return "$EXIT_NOINPUT"
+    fi
+    if [[ ! -r "$input_file" ]]; then
+      log_error "cannot read '$input_file'"
+      return "$EXIT_NOINPUT"
+    fi
+    [[ -n "$output_file" ]] || output_file="$(default_output_path "$input_file" "$language_code")"
+    if [[ "$output_file" == "$input_file" ]]; then
+      log_error "the output file is the input file; pass a different -o"
+      return "$EXIT_USAGE"
+    fi
+    if [[ -e "$output_file" && "$force" -ne 1 ]]; then
+      log_error "'$output_file' already exists; pass --force to overwrite it"
+      return "$EXIT_USAGE"
+    fi
+  fi
 
   trap 'printf "\n"; exit '"$EXIT_INTERRUPTED" INT
   trap cleanup EXIT
 
-  local language status
-  language="$(parse_language_argument "$@")" || {
-    status=$?
-    usage >&2
-    return "$status"
-  }
-
-  # Before any real work: this re-execs the script on its first run.
-  setup_readline "$@"
+  # Before any real work: this re-execs the script on its first run. Only the
+  # interactive loop needs readline, so file mode skips it.
+  [[ -n "$input_file" ]] || setup_readline "$@"
 
   ensure_server || return $?
   notify_if_model_missing
+
+  if [[ -n "$input_file" ]]; then
+    log_info "model: $MODEL - translating $input_file into $language"
+    run_file "$language" "$input_file" "$output_file"
+    return $?
+  fi
 
   log_info "model: $MODEL - quit with Ctrl-D or Ctrl-C"
   run_repl "$language"
