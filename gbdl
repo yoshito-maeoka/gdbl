@@ -592,6 +592,9 @@ run_file() {
 main() {
   local language_code="$DEFAULT_LANGUAGE_CODE"
   local input_file="" output_file="" force=0
+  # Saved before the option loop shifts them away: the readline re-exec below
+  # restarts the script and has to hand it the arguments it was given.
+  local -a original_args=("$@")
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -691,7 +694,9 @@ main() {
 
   # Before any real work: this re-execs the script on its first run. Only the
   # interactive loop needs readline, so file mode skips it.
-  [[ -n "$input_file" ]] || setup_readline "$@"
+  # `${a[@]+...}`: an empty array is an unset variable to bash 3.2, and `set -u`
+  # would abort on the bare expansion.
+  [[ -n "$input_file" ]] || setup_readline ${original_args[@]+"${original_args[@]}"}
 
   ensure_server || return $?
   notify_if_model_missing

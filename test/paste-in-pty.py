@@ -6,11 +6,13 @@ bracketed paste in its own buffer and discards everything after the first
 newline, so a pasted paragraph reached the model as one line. A pipe cannot
 reproduce it, so the CLI is driven through a pty instead.
 
-Usage: paste-in-pty.py <gbdl> <text-file>
-       paste-in-pty.py --typed <gbdl>
+Usage: paste-in-pty.py [--lang CODE] <gbdl> <text-file>
+       paste-in-pty.py [--lang CODE] --typed <gbdl>
 
 `--typed` sends two lines the way a person types them, with a pause between,
 to check that collecting a paste never reaches into the next line.
+
+`--lang` is the code passed to gbdl as `-l` (default: ja).
 
 Prints the pty session to stdout; the caller inspects the stub's prompt log.
 """
@@ -50,16 +52,35 @@ def finish(pid, fd):
         pass
 
 
+def parse_args(argv):
+    """Returns (typed, lang, gbdl, text) from the command line."""
+    typed = False
+    lang = "ja"
+    positional = []
+
+    index = 0
+    while index < len(argv):
+        if argv[index] == "--typed":
+            typed = True
+            index += 1
+        elif argv[index] == "--lang":
+            lang = argv[index + 1]
+            index += 2
+        else:
+            positional.append(argv[index])
+            index += 1
+
+    gbdl = positional[0]
+    text = None if typed else open(positional[1]).read()
+    return typed, lang, gbdl, text
+
+
 def main():
-    typed = sys.argv[1] == "--typed"
-    if typed:
-        gbdl, text = sys.argv[2], None
-    else:
-        gbdl, text = sys.argv[1], open(sys.argv[2]).read()
+    typed, lang, gbdl, text = parse_args(sys.argv[1:])
 
     pid, fd = pty.fork()
     if pid == 0:
-        os.execvp(gbdl, [gbdl, "-l", "ja"])
+        os.execvp(gbdl, [gbdl, "-l", lang])
 
     banner = drain(fd, 2.0)
 

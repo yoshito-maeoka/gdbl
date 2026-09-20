@@ -259,6 +259,25 @@ test_paste_without_a_trailing_newline() {
     "the last line is translated even with no newline after it"
 }
 
+# Terminal-only regression: the readline re-exec restarted the script after
+# the option loop had already shifted the arguments away, so it came back with
+# an empty argv and every interactive session fell back to the default
+# language, whatever -l had asked for.
+test_language_option_survives_the_readline_reexec() {
+  if ! command -v python3 >/dev/null 2>&1; then
+    printf '  SKIP: python3 not available\n'
+    return 0
+  fi
+
+  local session
+  session="$(python3 "$TEST_DIR/paste-in-pty.py" --typed --lang hr "$GBDL" 2>/dev/null)"
+
+  assert_contains "$(cat "$PROMPT_LOG")" "in Croatian" \
+    "'-l hr' still selects Croatian on a terminal"
+  assert_contains "$session" "[Croatian] > " \
+    "the prompt label shows the chosen language"
+}
+
 # The drain must not reach into what the user types next.
 test_typed_lines_stay_separate() {
   if ! command -v python3 >/dev/null 2>&1; then
