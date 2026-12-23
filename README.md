@@ -88,7 +88,7 @@ gbdl [-l CODE] [-f FILE] [-o FILE]
 | `-L`              | `--list`          | List the supported language codes                         |
 | `-h`              | `--help`          | Show usage                                                |
 
-`--lang=de` works as well as `--lang de`, and the code is case-insensitive.
+`--lang=de` and `-lde` work as well as `--lang de`, and the code is case-insensitive.
 Any of the 183 ISO 639-1 codes is accepted — `ja`, `en`, `de`, `fr`, `zh`,
 `pt`, `ko`, … — and an unknown one is a usage error.
 
@@ -161,6 +161,14 @@ too long for Apple's model:
 
 ```
 please translate this text in {language}, and please print out only the result:
+{text}
+```
+
+Apple's model gets a slightly different wording, because it sometimes answered
+in English with the one above:
+
+```
+Translate this text into {language}. Print only the {language} translation:
 {text}
 ```
 

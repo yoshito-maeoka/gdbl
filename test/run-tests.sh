@@ -20,6 +20,7 @@ setup() {
 
   PROMPT_LOG="$WORK_DIR/prompt.log"
   CALL_LOG="$WORK_DIR/calls.log"
+  RUN_ARGS_LOG="$WORK_DIR/run-args.log"
   SERVER_STATE="$WORK_DIR/server.state"
   : >"$PROMPT_LOG"
   : >"$CALL_LOG"
@@ -34,9 +35,10 @@ case "$1" in
   # Like the real `ollama run`, this drains stdin: the CLI must not let it
   # eat the input lines that are still queued.
   run)
-    printf '%s' "$3" >>"$PROMPT_LOG"
+    printf '%s\n' "${*:2:$#-2}" >>"$RUN_ARGS_LOG"
+    printf '%s' "${*: -1}" >>"$PROMPT_LOG"
     cat >/dev/null
-    [[ -n "${FAIL_ON:-}" && "$3" == *"$FAIL_ON"* ]] && exit 1
+    [[ -n "${FAIL_ON:-}" && "${*: -1}" == *"$FAIL_ON"* ]] && exit 1
     printf 'TRANSLATED\n'
     ;;
 esac
@@ -72,7 +74,7 @@ esac
 STUB
   chmod +x "$STUB_DIR/ollama" "$STUB_DIR/fm"
 
-  export CALL_LOG PROMPT_LOG SERVER_STATE
+  export CALL_LOG PROMPT_LOG RUN_ARGS_LOG SERVER_STATE
   export PATH="$STUB_DIR:$PATH"
 }
 
@@ -131,6 +133,11 @@ test_any_iso_639_1_code_is_accepted() {
 test_long_and_equals_forms() {
   printf 'hello\n' | "$GBDL" --lang=de >/dev/null 2>&1
   assert_contains "$(cat "$PROMPT_LOG")" "in German" "'--lang=de' selects German"
+}
+
+test_language_code_attached_to_the_option() {
+  printf 'hello\n' | "$GBDL" -lfr >/dev/null 2>&1
+  assert_contains "$(cat "$PROMPT_LOG")" "in French" "'-lfr' selects French"
 }
 
 test_unknown_language_code_fails() {
@@ -335,10 +342,10 @@ test_model_is_overridable() {
 test_apple_model_translates_with_fm() {
   local output
   output="$(printf 'guten Tag\n' | GBDL_MODEL=apple "$GBDL" -l ja 2>/dev/null)"
-  local expected='please translate this text in Japanese, and please print out only the result:
+  local expected='Translate this text into Japanese. Print only the Japanese translation:
 guten Tag'
   assert_contains "$output" "APPLE TRANSLATED" "the output of fm is printed"
-  assert_equals "$(cat "$PROMPT_LOG")" "$expected" "fm gets the same prompt as ollama"
+  assert_equals "$(cat "$PROMPT_LOG")" "$expected" "the prompt names the target language twice"
   assert_contains "$(cat "$CALL_LOG")" \
     "fm respond --guardrails permissive-content-transformations" \
     "fm runs with the guardrails meant for transforming text"
@@ -432,7 +439,7 @@ test_long_paragraph_is_cut_at_sentence_ends() {
   sentences 100 . ' ' | echo_translate en
   # Each prompt follows the previous one directly in the log, so a piece that
   # ends a sentence leaves a full stop in front of the next prompt.
-  assert_equals "$(grep -o '.please translate' "$PROMPT_LOG" | sort -u)" ".please translate" \
+  assert_equals "$(grep -o '.Translate this' "$PROMPT_LOG" | sort -u)" ".Translate this" \
     "no piece ends in the middle of a sentence"
 }
 
@@ -517,6 +524,14 @@ test_file_mode_output_name_follows_the_language_code() {
   "$GBDL" -l de -f "$WORK_DIR/test.txt" >/dev/null 2>&1
   assert_equals "$([[ -f "$WORK_DIR/test-de.txt" ]] && printf yes || printf no)" "yes" \
     "-l de writes test-de.txt"
+}
+
+# `ollama run` wraps words with cursor movements, which end up in the file.
+test_file_mode_turns_off_word_wrap() {
+  printf 'hello\n' >"$WORK_DIR/test.txt"
+  "$GBDL" -f "$WORK_DIR/test.txt" >/dev/null 2>&1
+  assert_equals "$(cat "$RUN_ARGS_LOG")" "--nowordwrap gemma3:12b" \
+    "ollama does not wrap words in a file"
 }
 
 test_file_mode_without_a_suffix() {
