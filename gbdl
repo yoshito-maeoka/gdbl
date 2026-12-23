@@ -405,6 +405,15 @@ prepare_model() {
 
 build_prompt() {
   local language="$1" text="$2"
+
+  if is_apple_model; then
+    # Naming the language twice matters: with the wording below, Apple's model
+    # regularly answered in English when asked for Portuguese.
+    printf 'Translate this text into %s. Print only the %s translation:\n%s' \
+      "$language" "$language" "$text"
+    return 0
+  fi
+
   printf 'please translate this text in %s, and please print out only the result:\n%s' \
     "$language" "$text"
 }
@@ -422,7 +431,12 @@ translate() {
     return $?
   fi
 
-  ollama run "$MODEL" "$prompt" </dev/null
+  if [[ -t 1 ]]; then
+    ollama run "$MODEL" "$prompt" </dev/null
+  else
+    # Word wrap is done with cursor movements, which do not belong in a file.
+    ollama run --nowordwrap "$MODEL" "$prompt" </dev/null
+  fi
 }
 
 # Like translate, but says which text could not be translated.
@@ -800,6 +814,10 @@ main() {
         ;;
       -l=* | --lang=* | --language=*)
         language_code="${1#*=}"
+        shift
+        ;;
+      -l?*)
+        language_code="${1#-l}"
         shift
         ;;
       -f | --file)
