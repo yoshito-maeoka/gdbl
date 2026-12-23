@@ -9,7 +9,7 @@ _____ ____  ____  ____    ____ ___  _ _____   ____  _____ _____ ____  _
 ```
 
 A DeepL-style translator for your terminal, running fully offline on a local
-[Ollama](https://ollama.com) model.
+[Ollama](https://ollama.com) model, or on the model built into macOS.
 
 `gbdl` is a thin wrapper around `ollama run {your-favorite-model}` that adds a fixed
 translation prompt, an interactive read–translate–print loop and a file mode.
@@ -36,7 +36,9 @@ gbdl: model: gemma3:12b - quit with Ctrl-D or Ctrl-C
 - **File mode** — `-f test.txt` writes `test-ja.txt` next to the original
 - **Auto-starts the Ollama server** if it is not already running
 - **Result only** — the prompt asks the model to print nothing but the translation
-- **Zero dependencies** beyond `bash` and `ollama`
+- **Apple's on-device model** as an alternative to Ollama, with
+  `GBDL_MODEL=apple`
+- **Zero dependencies** beyond `bash` and `ollama` (or macOS's own `fm`)
 - **Line editing** — arrow keys and history via readline
 
 ## Requirements
@@ -49,6 +51,9 @@ gbdl: model: gemma3:12b - quit with Ctrl-D or Ctrl-C
   ```
 
   If the model is missing, the first translation pulls it automatically.
+
+  Neither is needed if you only use
+  [Apple's on-device model](#apples-on-device-model).
 
 - `bash` 4.0+ recommended. It still runs on the 3.2 that macOS ships, but 3.2
   has neither sub-second `read` timeouts nor `read -t 0`, so pastes are
@@ -142,12 +147,17 @@ code appended (`notes` → `notes-ja`). `-o` overrides it:
 gbdl -l fr -f docs/intro.md -o /tmp/intro.fr.md
 ```
 
+If a paragraph cannot be translated, `gbdl` names it, writes the rest, says that
+the file is incomplete and exits with 70.
+
 An existing output file is never clobbered silently: `gbdl` stops with a usage
 error unless `--force` is given.
 
 ## How it works
 
-For every paragraph, `gbdl` calls `ollama run` once with this prompt:
+For every paragraph, `gbdl` calls `ollama run` (or `fm respond`, with
+`GBDL_MODEL=apple`) once with this prompt, or once per piece if the paragraph is
+too long for Apple's model:
 
 ```
 please translate this text in {language}, and please print out only the result:
@@ -182,7 +192,7 @@ keystroke is still milliseconds away. Typed lines are therefore untouched:
 each is its own block, translated immediately, with nothing swallowed from the
 line that follows.
 
-Before the first translation, `gbdl` checks the server with `ollama ps`. If it
+With an Ollama model, before the first translation, `gbdl` checks the server with `ollama ps`. If it
 is not answering, `ollama serve` is started in the background with STDOUT and
 STDERR redirected to `/dev/null`, and `gbdl` waits (up to 30 s) until the
 server is ready. The server is deliberately left running when `gbdl` exits, so
@@ -190,15 +200,44 @@ later sessions start instantly.
 
 ## Configuration
 
-| Variable     | Default      | Description         |
-| ------------ | ------------ | ------------------- |
-| `GBDL_MODEL` | `gemma3:12b` | Ollama model to run |
+| Variable     | Default      | Description                                                |
+| ------------ | ------------ | ---------------------------------------------------------- |
+| `GBDL_MODEL` | `gemma3:12b` | Ollama model to run, or `apple` for Apple's on-device model |
 
 Use a smaller model on a memory-constrained machine:
 
 ```sh
 GBDL_MODEL=gemma3:4b gbdl -l en
 ```
+
+### Apple's on-device model
+
+On a Mac that has the `fm` command (macOS 27) and Apple Intelligence, `gbdl`
+can use the model built into the system. Ollama is not needed for it:
+
+```sh
+GBDL_MODEL=apple gbdl -l de
+```
+
+To make it the default, put `export GBDL_MODEL=apple` in your shell profile.
+
+Set it up once:
+
+1. Turn on Apple Intelligence in System Settings and let the model download.
+2. Accept Apple's licence for the command with `sudo fm license`.
+3. Check that `fm available` prints `System model available`.
+
+Apple lists far fewer languages for this model than `gbdl` accepts: Chinese,
+Danish, Dutch, English, French, German, Italian, Japanese, Korean, Norwegian,
+Portuguese, Spanish, Swedish, Turkish and Vietnamese. For any other target
+language `gbdl` prints a warning and translates anyway; an Ollama model is
+usually the better choice there.
+
+The model takes a limited amount of text at once, so `gbdl` splits a very long
+paragraph (more than about 1000 tokens, roughly 3500 characters of English or
+1600 of Japanese) into pieces, translates them one by one and puts them back
+together. It cuts at the end of a sentence where it can. The model does not see
+the other pieces, so a term or the level of politeness may change between them.
 
 ## Exit codes
 
@@ -207,7 +246,8 @@ GBDL_MODEL=gemma3:4b gbdl -l en
 | `0`   | Clean exit (<kbd>Ctrl-D</kbd>, `--help` or `--list`)          |
 | `2`   | Usage error — unknown option or code, or the output exists    |
 | `66`  | The input file given to `-f` is missing or unreadable         |
-| `69`  | `ollama` not found, or the server failed to start             |
+| `69`  | `ollama` or `fm` not found, the server failed to start, or Apple's model is not available |
+| `70`  | Part of a file could not be translated; the rest was written  |
 | `130` | Interrupted with <kbd>Ctrl-C</kbd>                            |
 
 ## Development
@@ -225,8 +265,8 @@ Run the tests:
 ./test/run-tests.sh
 ```
 
-The suite executes the real CLI against a stub `ollama` binary injected into
-`PATH`, so it needs neither a downloaded model nor a running server and
+The suite executes the real CLI against stub `ollama` and `fm` binaries injected
+into `PATH`, so it needs neither a downloaded model nor a running server and
 finishes in a couple of seconds. It covers option parsing, language-code
 resolution, the exact prompt text, paragraph grouping, blank-line handling,
 file mode with its default and explicit output names, EOF behaviour, error

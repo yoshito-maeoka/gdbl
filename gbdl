@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 #
-# gbdl - a translator on top of `ollama run gemma3:12b`.
+# gbdl - a translator on top of `ollama run gemma3:12b`, or of Apple's
+# on-device model when GBDL_MODEL=apple.
 #
 # Usage: gbdl [-l CODE] [-f FILE] [-o FILE]
 #   -l CODE  target language as a two-letter ISO 639-1 code (default: ja)
@@ -14,12 +15,23 @@ set -uo pipefail
 
 readonly DEFAULT_MODEL="gemma3:12b"
 readonly MODEL="${GBDL_MODEL:-$DEFAULT_MODEL}"
+# The GBDL_MODEL value that selects Apple's on-device model, run with the `fm`
+# command of macOS, instead of an Ollama model.
+readonly APPLE_MODEL="apple"
+# The languages Apple lists for that model, as ISO 639-1 codes. `no` stands in
+# for the `nb` that Apple lists.
+readonly APPLE_LANGUAGE_CODES=" da de en es fr it ja ko nb nl no pt sv tr vi zh "
+# The longest prompt sent to Apple's model in one go. Its context holds about
+# 4000 tokens, shared by the prompt and the translation; a translation can take
+# more tokens than its source, so this stays well below half.
+readonly APPLE_MAX_PROMPT_TOKENS=1000
 readonly DEFAULT_LANGUAGE_CODE="ja"
 readonly SERVER_START_TIMEOUT_SECONDS=30
 readonly SERVER_POLL_INTERVAL_SECONDS=0.3
 readonly EXIT_USAGE=2
 readonly EXIT_NOINPUT=66
 readonly EXIT_UNAVAILABLE=69
+readonly EXIT_INCOMPLETE=70
 readonly EXIT_INTERRUPTED=130
 
 # ISO 639-1 code to language name, one `code:Name` per line, generated from
@@ -232,7 +244,7 @@ usage() {
   cat <<'USAGE'
 Usage: gbdl [-l CODE] [-f FILE] [-o FILE]
 
-Translator backed by a local Ollama model. Interactive unless -f is given.
+Translator backed by a local model. Interactive unless -f is given.
 
 Options:
   -l, --lang CODE     target language as a two-letter ISO 639-1 code
@@ -246,7 +258,8 @@ Options:
   -h, --help          show this help
 
 Environment:
-  GBDL_MODEL          Ollama model to use (default: gemma3:12b)
+  GBDL_MODEL          Ollama model to use (default: gemma3:12b), or `apple`
+                      for the on-device model built into macOS
 
 Quit the interactive loop with Ctrl-D or Ctrl-C.
 USAGE
@@ -350,6 +363,46 @@ notify_if_model_missing() {
   fi
 }
 
+is_apple_model() {
+  [[ "$MODEL" == "$APPLE_MODEL" ]]
+}
+
+ensure_apple_model() {
+  if ! command -v fm >/dev/null 2>&1; then
+    log_error "'fm' not found in PATH; GBDL_MODEL=$APPLE_MODEL needs a macOS version that includes it"
+    return "$EXIT_UNAVAILABLE"
+  fi
+
+  # On failure fm says why: the licence is not accepted, Apple Intelligence is
+  # off, the model is still downloading, ...
+  local status_text
+  if ! status_text="$(fm available 2>&1 </dev/null)"; then
+    log_error "Apple's model cannot be used: $status_text"
+    log_error "check Apple Intelligence in System Settings, then run 'fm available'"
+    return "$EXIT_UNAVAILABLE"
+  fi
+}
+
+warn_if_apple_language_unsupported() {
+  local code="$1" language="$2"
+  [[ "$APPLE_LANGUAGE_CODES" == *" $code "* ]] && return 0
+  log_info "Apple's model does not officially support $language; the translation may be poor"
+}
+
+# Makes sure the selected model can be called.
+prepare_model() {
+  local code="$1" language="$2"
+
+  if is_apple_model; then
+    ensure_apple_model || return $?
+    warn_if_apple_language_unsupported "$code" "$language"
+    return 0
+  fi
+
+  ensure_server || return $?
+  notify_if_model_missing
+}
+
 build_prompt() {
   local language="$1" text="$2"
   printf 'please translate this text in %s, and please print out only the result:\n%s' \
@@ -360,9 +413,128 @@ translate() {
   local language="$1" text="$2"
   local prompt
   prompt="$(build_prompt "$language" "$text")"
-  # stdin is closed for the child: `ollama run` reads it and would otherwise
-  # consume the lines still queued behind the current one (a pasted block).
+  # stdin is closed for the child: it reads it and would otherwise consume the
+  # lines still queued behind the current one (a pasted block).
+  if is_apple_model; then
+    # These guardrails are the ones Apple provides for transforming text the
+    # user supplies; the default ones refuse more of it.
+    fm respond --guardrails permissive-content-transformations "$prompt" </dev/null
+    return $?
+  fi
+
   ollama run "$MODEL" "$prompt" </dev/null
+}
+
+# Like translate, but says which text could not be translated.
+translate_or_report() {
+  local language="$1" text="$2"
+  translate "$language" "$text" && return 0
+
+  local excerpt="${text:0:60}"
+  log_error "translation failed for the text starting with: ${excerpt//$'\n'/ }"
+  return "$EXIT_INCOMPLETE"
+}
+
+fits_apple_model() {
+  local prompt bytes tokens
+  prompt="$(build_prompt "$1" "$2")"
+
+  # A token is at least one byte, so short text needs no counting.
+  bytes="$(printf '%s' "$prompt" | wc -c)"
+  [[ "$bytes" -le "$APPLE_MAX_PROMPT_TOKENS" ]] && return 0
+
+  # No count, for instance because the text is too long for a command line,
+  # means it has to be split.
+  tokens="$(fm count-tokens -q "$prompt" 2>/dev/null </dev/null)" || return 1
+  [[ "$tokens" =~ ^[0-9]+$ && "$tokens" -le "$APPLE_MAX_PROMPT_TOKENS" ]]
+}
+
+# Sets CUT to the end of the marker closest to the middle of the text, or to 0
+# if none of the markers splits the text in two.
+CUT=0
+find_cut() {
+  local text="$1"
+  shift
+  local middle=$((${#text} / 2))
+  local first="${text:0:middle}" second="${text:middle}"
+  local marker before candidate distance best_distance=${#text}
+  local -a candidates
+
+  CUT=0
+  for marker in "$@"; do
+    candidates=(0)
+    if [[ "$first" == *"$marker"* ]]; then
+      before="${first%"$marker"*}"
+      candidates+=($((${#before} + ${#marker})))
+    fi
+    if [[ "$second" == *"$marker"* ]]; then
+      before="${second%%"$marker"*}"
+      candidates+=($((middle + ${#before} + ${#marker})))
+    fi
+
+    for candidate in "${candidates[@]}"; do
+      [[ "$candidate" -gt 0 && "$candidate" -lt ${#text} ]] || continue
+      distance=$((candidate > middle ? candidate - middle : middle - candidate))
+      if [[ "$distance" -lt "$best_distance" ]]; then
+        CUT="$candidate"
+        best_distance="$distance"
+      fi
+    done
+  done
+}
+
+# Splits text near its middle into SPLIT_HEAD and SPLIT_TAIL: at the end of a
+# sentence if there is one, else at a line break, a space or any character.
+# SPLIT_GAP is the white space that was between them.
+SPLIT_HEAD=""
+SPLIT_TAIL=""
+SPLIT_GAP=""
+split_text() {
+  local text="$1"
+  find_cut "$text" '. ' '! ' '? ' $'.\n' $'!\n' $'?\n' '。' '！' '？'
+  [[ "$CUT" -gt 0 ]] || find_cut "$text" $'\n'
+  [[ "$CUT" -gt 0 ]] || find_cut "$text" ' '
+  [[ "$CUT" -gt 0 ]] || CUT=$((${#text} / 2))
+
+  local head="${text:0:CUT}" tail="${text:CUT}"
+  local head_gap="${head##*[![:space:]]}" tail_gap="${tail%%[![:space:]]*}"
+  SPLIT_HEAD="${head%"$head_gap"}"
+  SPLIT_TAIL="${tail#"$tail_gap"}"
+  SPLIT_GAP="$head_gap$tail_gap"
+}
+
+# Prints what goes between two translated pieces: a line break and the
+# indentation after it are kept, and sentences are separated the way the target
+# language does it.
+piece_separator() {
+  local language="$1" gap="$2"
+  if [[ "$gap" == *$'\n'* ]]; then
+    printf '\n%s' "${gap##*$'\n'}"
+  elif [[ "$language" != "Japanese" && "$language" != "Chinese" ]]; then
+    printf ' '
+  fi
+}
+
+# Translates text in pieces that fit Apple's model, halving it until they do.
+# Prints no newline at the end. A failed piece does not stop the others.
+translate_in_pieces() {
+  local language="$1" text="$2"
+  [[ -n "$text" ]] || return 0
+
+  if fits_apple_model "$language" "$text"; then
+    local translation status=0
+    translation="$(translate_or_report "$language" "$text")" || status=$?
+    printf '%s' "$translation"
+    return "$status"
+  fi
+
+  split_text "$text"
+  # Copied: the recursive calls overwrite the globals.
+  local head="$SPLIT_HEAD" tail="$SPLIT_TAIL" gap="$SPLIT_GAP" result=0
+  translate_in_pieces "$language" "$head" || result=$?
+  piece_separator "$language" "$gap"
+  translate_in_pieces "$language" "$tail" || result=$?
+  return "$result"
 }
 
 # Readline buffers a bracketed paste in its own line buffer and throws away
@@ -417,7 +589,8 @@ cleanup() {
 }
 
 is_blank() {
-  [[ -z "${1//[[:space:]]/}" ]]
+  # Not a substitution: bash 3.2 takes minutes for one on a very long line.
+  [[ "$1" != *[![:space:]]* ]]
 }
 
 # Appends the rest of a paste to BLOCK_LINES.
@@ -518,22 +691,29 @@ translate_paragraph() {
   local text
   text="$(printf '%s\n' "$@")"
 
-  if ! translate "$language" "$text"; then
-    log_error "translation failed"
+  if ! is_apple_model || fits_apple_model "$language" "$text"; then
+    translate_or_report "$language" "$text"
+    return $?
   fi
+
+  local status=0
+  translate_in_pieces "$language" "$text" || status=$?
+  printf '\n'
+  return "$status"
 }
 
 # Prints the block's translation with the shape of the original: runs of
 # non-blank lines are translated as one paragraph, blank lines stay blank.
+# Goes on after a failed paragraph, but then returns EXIT_INCOMPLETE.
 translate_block() {
   local language="$1"
   local -a paragraph=()
-  local line
+  local line status=0
 
   for line in "${BLOCK_LINES[@]}"; do
     if is_blank "$line"; then
       if [[ ${#paragraph[@]} -gt 0 ]]; then
-        translate_paragraph "$language" "${paragraph[@]}"
+        translate_paragraph "$language" "${paragraph[@]}" || status="$EXIT_INCOMPLETE"
         paragraph=()
       fi
       printf '\n'
@@ -543,8 +723,9 @@ translate_block() {
   done
 
   if [[ ${#paragraph[@]} -gt 0 ]]; then
-    translate_paragraph "$language" "${paragraph[@]}"
+    translate_paragraph "$language" "${paragraph[@]}" || status="$EXIT_INCOMPLETE"
   fi
+  return "$status"
 }
 
 block_has_text() {
@@ -585,7 +766,13 @@ run_file() {
     return 0
   fi
 
-  translate_block "$language" >"$output" || return "$EXIT_NOINPUT"
+  local status=0
+  translate_block "$language" >"$output" || status=$?
+  if [[ "$status" -eq "$EXIT_INCOMPLETE" ]]; then
+    log_error "wrote $output, but it is incomplete: part of the text could not be translated"
+    return "$EXIT_INCOMPLETE"
+  fi
+  [[ "$status" -eq 0 ]] || return "$EXIT_NOINPUT"
   log_info "wrote $output"
 }
 
@@ -698,8 +885,7 @@ main() {
   # would abort on the bare expansion.
   [[ -n "$input_file" ]] || setup_readline ${original_args[@]+"${original_args[@]}"}
 
-  ensure_server || return $?
-  notify_if_model_missing
+  prepare_model "$language_code" "$language" || return $?
 
   if [[ -n "$input_file" ]]; then
     log_info "model: $MODEL - translating $input_file into $language"

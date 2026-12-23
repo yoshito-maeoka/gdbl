@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 #
-# Tests for gbdl. Runs the CLI against a stub `ollama` binary, so no model
-# and no real server are required.
+# Tests for gbdl. Runs the CLI against stub `ollama` and `fm` binaries, so no
+# model and no real server are required.
 
 set -uo pipefail
 
@@ -33,10 +33,44 @@ case "$1" in
   list)  printf 'gemma3:12b\tabc123\t8.1 GB\n' ;;
   # Like the real `ollama run`, this drains stdin: the CLI must not let it
   # eat the input lines that are still queued.
-  run)   printf '%s' "$3" >>"$PROMPT_LOG"; cat >/dev/null; printf 'TRANSLATED\n' ;;
+  run)
+    printf '%s' "$3" >>"$PROMPT_LOG"
+    cat >/dev/null
+    [[ -n "${FAIL_ON:-}" && "$3" == *"$FAIL_ON"* ]] && exit 1
+    printf 'TRANSLATED\n'
+    ;;
 esac
 STUB
-  chmod +x "$STUB_DIR/ollama"
+
+  # Apple's CLI. The prompt is the last argument; everything before it goes to
+  # the call log. FM_UNAVAILABLE, when set, is the reason it reports. A token is
+  # a byte here, and FM_ECHO returns the text itself as its translation.
+  cat >"$STUB_DIR/fm" <<'STUB'
+#!/usr/bin/env bash
+case "$1" in
+  available)
+    printf 'fm available\n' >>"$CALL_LOG"
+    [[ -z "${FM_UNAVAILABLE:-}" ]] && { printf 'System model available\n'; exit 0; }
+    printf 'System model unavailable: %s\n' "$FM_UNAVAILABLE"
+    exit 1
+    ;;
+  count-tokens)
+    printf '%s' "${*: -1}" | wc -c | tr -d ' '
+    ;;
+  respond)
+    printf 'fm %s\n' "${*:1:$#-1}" >>"$CALL_LOG"
+    printf '%s' "${*: -1}" >>"$PROMPT_LOG"
+    cat >/dev/null
+    [[ -n "${FAIL_ON:-}" && "${*: -1}" == *"$FAIL_ON"* ]] && exit 1
+    if [[ -n "${FM_ECHO:-}" ]]; then
+      printf '%s\n' "${*: -1}" | tail -n +2
+    else
+      printf 'APPLE TRANSLATED\n'
+    fi
+    ;;
+esac
+STUB
+  chmod +x "$STUB_DIR/ollama" "$STUB_DIR/fm"
 
   export CALL_LOG PROMPT_LOG SERVER_STATE
   export PATH="$STUB_DIR:$PATH"
@@ -294,6 +328,177 @@ test_typed_lines_stay_separate() {
 test_model_is_overridable() {
   printf 'hello\n' | GBDL_MODEL="tiny:1b" "$GBDL" >/dev/null 2>&1
   assert_contains "$(cat "$PROMPT_LOG")" "please translate" "custom model still translates"
+}
+
+# --- Apple's on-device model -------------------------------------------------
+
+test_apple_model_translates_with_fm() {
+  local output
+  output="$(printf 'guten Tag\n' | GBDL_MODEL=apple "$GBDL" -l ja 2>/dev/null)"
+  local expected='please translate this text in Japanese, and please print out only the result:
+guten Tag'
+  assert_contains "$output" "APPLE TRANSLATED" "the output of fm is printed"
+  assert_equals "$(cat "$PROMPT_LOG")" "$expected" "fm gets the same prompt as ollama"
+  assert_contains "$(cat "$CALL_LOG")" \
+    "fm respond --guardrails permissive-content-transformations" \
+    "fm runs with the guardrails meant for transforming text"
+}
+
+test_apple_model_never_touches_ollama() {
+  printf 'hello\n' | GBDL_MODEL=apple "$GBDL" >/dev/null 2>&1
+  assert_equals "$(grep -cvE '^fm ' "$CALL_LOG")" "0" "ollama is not called"
+}
+
+test_default_model_never_touches_fm() {
+  printf 'hello\n' | "$GBDL" >/dev/null 2>&1
+  assert_equals "$(grep -c '^fm ' "$CALL_LOG")" "0" "fm is not called"
+}
+
+test_apple_model_does_not_swallow_pending_input() {
+  printf 'one\n\ntwo\n\nthree\n' | GBDL_MODEL=apple "$GBDL" -l en >/dev/null 2>&1
+  assert_equals "$(grep -c '^fm respond' "$CALL_LOG")" "3" \
+    "every paragraph reaches fm"
+}
+
+test_apple_model_in_file_mode() {
+  printf 'hello\n' >"$WORK_DIR/test.txt"
+  GBDL_MODEL=apple "$GBDL" -f "$WORK_DIR/test.txt" >/dev/null 2>&1
+  assert_equals "$(cat "$WORK_DIR/test-ja.txt")" "APPLE TRANSLATED" \
+    "the translation of fm is written to the output file"
+}
+
+test_apple_model_not_ready_fails_with_the_reason() {
+  local output status
+  output="$(printf 'hello\n' | FM_UNAVAILABLE=modelNotReady GBDL_MODEL=apple "$GBDL" 2>&1)"
+  status=$?
+  assert_equals "$status" "69" "an unavailable Apple model exits with 69"
+  assert_contains "$output" "modelNotReady" "the reason given by fm is shown"
+}
+
+test_apple_model_without_fm_fails() {
+  # A PATH with only what gbdl needs to get this far: macOS has a real fm.
+  local bare_dir="$WORK_DIR/bare" tool output status
+  mkdir -p "$bare_dir"
+  for tool in bash tr; do
+    ln -s "$(command -v "$tool")" "$bare_dir/$tool"
+  done
+  output="$(printf 'hello\n' | PATH="$bare_dir" GBDL_MODEL=apple "$GBDL" 2>&1)"
+  status=$?
+  assert_equals "$status" "69" "a missing fm exits with 69"
+  assert_contains "$output" "'fm' not found" "the missing command is named"
+}
+
+test_apple_model_warns_about_an_unsupported_language() {
+  local output
+  output="$(printf 'hello\n' | GBDL_MODEL=apple "$GBDL" -l sw 2>&1)"
+  assert_contains "$output" "does not officially support Swahili" "the user is warned"
+  assert_contains "$output" "APPLE TRANSLATED" "the text is translated all the same"
+}
+
+test_apple_model_does_not_warn_about_a_supported_language() {
+  local output
+  output="$(printf 'hello\n' | GBDL_MODEL=apple "$GBDL" -l DE 2>&1)"
+  assert_equals "$(grep -c 'officially support' <<<"$output")" "0" "no warning for German"
+}
+
+# --- long paragraphs on Apple's model ----------------------------------------
+
+# Prints COUNT numbered sentences, each followed by SEPARATOR but the last.
+sentences() {
+  local count="$1" stop="$2" separator="$3" i
+  for ((i = 1; i <= count; i++)); do
+    printf 'This is the sentence with number %d%s' "$i" "$stop"
+    [[ "$i" -lt "$count" ]] && printf '%s' "$separator"
+  done
+  printf '\n'
+}
+
+# Translates the text on stdin to CODE with a stub that echoes it.
+echo_translate() {
+  cat >"$WORK_DIR/long.txt"
+  FM_ECHO=1 GBDL_MODEL=apple "$GBDL" -l "$1" -f "$WORK_DIR/long.txt" -o "$WORK_DIR/out.txt" \
+    >/dev/null 2>&1
+}
+
+test_long_paragraph_is_split_and_rejoined() {
+  sentences 100 . ' ' | echo_translate en
+  assert_equals "$(cat "$WORK_DIR/out.txt")" "$(cat "$WORK_DIR/long.txt")" \
+    "every sentence comes back once, in order, as one paragraph"
+  assert_equals "$([[ "$(grep -c '^fm respond' "$CALL_LOG")" -gt 1 ]] && printf yes)" "yes" \
+    "the paragraph is sent in several pieces"
+}
+
+test_long_paragraph_is_cut_at_sentence_ends() {
+  sentences 100 . ' ' | echo_translate en
+  # Each prompt follows the previous one directly in the log, so a piece that
+  # ends a sentence leaves a full stop in front of the next prompt.
+  assert_equals "$(grep -o '.please translate' "$PROMPT_LOG" | sort -u)" ".please translate" \
+    "no piece ends in the middle of a sentence"
+}
+
+test_long_paragraph_without_sentence_ends_is_cut_at_line_breaks() {
+  sentences 100 '' $'\n' | echo_translate en
+  assert_equals "$(cat "$WORK_DIR/out.txt")" "$(cat "$WORK_DIR/long.txt")" \
+    "the lines come back unchanged"
+}
+
+test_long_paragraph_keeps_indentation_at_a_cut() {
+  sentences 100 '' $'\n    ' | echo_translate en
+  assert_equals "$(cat "$WORK_DIR/out.txt")" "$(cat "$WORK_DIR/long.txt")" \
+    "indented lines stay indented"
+}
+
+test_long_text_without_any_boundary_is_still_split() {
+  printf 'x%.0s' {1..3000} | echo_translate ja
+  assert_equals "$(tr -d '\n' <"$WORK_DIR/out.txt" | wc -c | tr -d ' ')" "3000" \
+    "nothing is lost"
+}
+
+test_long_japanese_paragraph_is_rejoined_without_spaces() {
+  local text="" i
+  for ((i = 0; i < 100; i++)); do text="${text}これは${i}番目の文です。"; done
+  printf '%s\n' "$text" | echo_translate ja
+  assert_equals "$(cat "$WORK_DIR/out.txt")" "$text" "no space is put between sentences"
+}
+
+test_short_paragraph_is_not_split() {
+  printf 'One. Two. Three.\n' | GBDL_MODEL=apple "$GBDL" -l en >/dev/null 2>&1
+  assert_equals "$(grep -c '^fm respond' "$CALL_LOG")" "1" "a short paragraph goes out whole"
+}
+
+test_long_paragraph_is_not_split_for_ollama() {
+  sentences 100 . ' ' | "$GBDL" -l en >/dev/null 2>&1
+  assert_equals "$(grep -c '^run$' "$CALL_LOG")" "1" "ollama gets the paragraph whole"
+}
+
+# --- failed translations ------------------------------------------------------
+
+test_file_mode_reports_an_incomplete_translation() {
+  local output status
+  printf 'one\n\nBROKEN text\n\nthree\n' >"$WORK_DIR/test.txt"
+  output="$(FAIL_ON=BROKEN "$GBDL" -f "$WORK_DIR/test.txt" 2>&1)"
+  status=$?
+  assert_equals "$status" "70" "an incomplete translation exits with 70"
+  assert_contains "$output" "incomplete" "the user is told the file is incomplete"
+  assert_contains "$output" "BROKEN text" "the failed text is named"
+  assert_equals "$(grep -c TRANSLATED "$WORK_DIR/test-ja.txt")" "2" \
+    "the other paragraphs are still written"
+}
+
+test_a_failed_piece_makes_the_file_incomplete() {
+  sentences 100 . ' ' >"$WORK_DIR/test.txt"
+  FAIL_ON="number 50." FM_ECHO=1 GBDL_MODEL=apple "$GBDL" -f "$WORK_DIR/test.txt" >/dev/null 2>&1
+  assert_equals "$?" "70" "a failed piece exits with 70"
+  assert_contains "$(cat "$WORK_DIR/test-ja.txt")" "number 1." "pieces before it are kept"
+  assert_contains "$(cat "$WORK_DIR/test-ja.txt")" "number 100." "pieces after it are kept"
+}
+
+test_interactive_mode_carries_on_after_a_failure() {
+  local output status
+  output="$(printf 'BROKEN\n\nnext\n' | FAIL_ON=BROKEN "$GBDL" 2>&1)"
+  status=$?
+  assert_equals "$status" "0" "a failed translation does not end the session"
+  assert_contains "$output" "TRANSLATED" "the next paragraph is translated"
 }
 
 # --- file mode --------------------------------------------------------------
